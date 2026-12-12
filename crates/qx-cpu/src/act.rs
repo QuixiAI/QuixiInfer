@@ -43,10 +43,15 @@ pub fn quantize_q8_0(x: &[f32], out: &mut Vec<Q80>) {
     for xs in x.chunks_exact(32) {
         let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
         let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let id = if d != 0.0 {
+            let r = 1.0 / d;
+            if r.is_finite() { r } else { 0.0 }
+        } else {
+            0.0
+        };
         let mut b = Q80 { qs: [0; 32], d: half::f16::from_f32(d).to_f32() };
         for (q, v) in b.qs.iter_mut().zip(xs) {
-            *q = (v * id).round() as i8;
+            *q = (v * id).round().clamp(-127.0, 127.0) as i8;
         }
         out.push(b);
     }
