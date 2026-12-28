@@ -1,4 +1,5 @@
 //! Reading GGUF models and QuixiInfer's pack format.
+pub mod cattrellis;
 pub mod ggml;
 pub mod gguf;
 pub mod pack;
@@ -24,6 +25,7 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) {
         GgmlType::IQ3_XXS => dequant_iq3_xxs(src, out),
         GgmlType::IQ1_S => dequant_iq1_s(src, out),
         GgmlType::NVFP4 => dequant_nvfp4(src, out),
+        GgmlType::Fp8E4m3Ue8m0 => trellis::dequant_fp8_e4m3_ue8m0(src, out),
         t => panic!("no dequantizer for {t:?}"),
     }
 }

@@ -2,6 +2,7 @@
 //!
 //! Each `dequant_*` decodes whole blocks of one format into f32, in the element order ggml defines.
 pub mod tables;
+pub mod trellis;
 
 use half::{bf16, f16};
 use tables::{FP4_VALUES2, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, IQ4NL_VALUES, KSIGNS};

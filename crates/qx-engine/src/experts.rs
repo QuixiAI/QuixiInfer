@@ -21,6 +21,10 @@ pub fn wtype(t: GgmlType) -> WType {
         GgmlType::IQ3_XXS => WType::Iq3Xxs,
         GgmlType::IQ1_S => WType::Iq1S,
         GgmlType::Q2_K => WType::Q2K,
+        GgmlType::Trellis15 => WType::Trellis15,
+        GgmlType::Trellis2 => WType::Trellis2,
+        GgmlType::Trellis25 => WType::Trellis25,
+        GgmlType::Trellis3 => WType::Trellis3,
         t => panic!("no CPU expert kernels for {t:?}"),
     }
 }
@@ -37,6 +41,10 @@ pub fn ggml_of(w: WType) -> GgmlType {
         WType::Iq3Xxs => GgmlType::IQ3_XXS,
         WType::Iq1S => GgmlType::IQ1_S,
         WType::Q2K => GgmlType::Q2_K,
+        WType::Trellis15 => GgmlType::Trellis15,
+        WType::Trellis2 => GgmlType::Trellis2,
+        WType::Trellis25 => GgmlType::Trellis25,
+        WType::Trellis3 => GgmlType::Trellis3,
     }
 }
 

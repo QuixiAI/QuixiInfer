@@ -117,9 +117,31 @@ fn main() -> Result<()> {
             println!("ok");
             Ok(())
         }
+        Some("pack-cattrellis") => {
+            // qx-pack pack-cattrellis SAFETENSORS_DIR OUT.qxp --meta-gguf META.gguf [--profile FILE]
+            let dir = std::path::Path::new(&args[2]);
+            let out = std::path::Path::new(&args[3]);
+            let flag = |f: &str| args.iter().position(|a| a == f);
+            let meta_i = flag("--meta-gguf").ok_or_else(|| anyhow::anyhow!("--meta-gguf META.gguf is required"))?;
+            let meta = std::path::Path::new(&args[meta_i + 1]);
+            let routing: Vec<u32> = match flag("--profile") {
+                Some(i) => std::fs::read_to_string(&args[i + 1])?
+                    .lines()
+                    .filter_map(|l| {
+                        let mut v = l.split_whitespace().map(|x| x.parse::<u32>());
+                        Some(v.next()?.ok()? * 384 + v.next()?.ok()?)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            qx_pack::cattrellis::write_cattrellis(dir, out, meta, (!routing.is_empty()).then_some(&routing[..]))?;
+            qx_pack::pack::verify(out, None)?;
+            Ok(())
+        }
         _ => {
             eprintln!("usage: qx-pack inspect MODEL-00001-of-0000N.gguf | dump MODEL TENSOR N OUT_PREFIX");
             eprintln!("       qx-pack pack MODEL-00001-of-0000N.gguf OUT.qxp [--profile FILE] [--delete-shards]");
+            eprintln!("       qx-pack pack-cattrellis SAFETENSORS_DIR OUT.qxp --meta-gguf META.gguf [--profile FILE]");
             eprintln!("       qx-pack verify PACK.qxp [MODEL-00001-of-0000N.gguf]");
             eprintln!("       qx-pack scale-q8 MODEL.gguf TENSOR FACTOR   (multiply a Q8_0 tensor's block scales in place)");
             std::process::exit(2)

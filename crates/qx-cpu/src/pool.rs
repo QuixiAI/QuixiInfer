@@ -28,12 +28,34 @@ pub enum WType {
     Iq3Xxs,
     Iq1S,
     Q2K,
+    Trellis15,
+    Trellis2,
+    Trellis25,
+    Trellis3,
 }
 
 impl WType {
     /// Whether this format is dotted with Q8_K activations (256-element blocks) rather than Q8_0.
     pub fn q8k_activation(self) -> bool {
-        !matches!(self, WType::Iq4Nl | WType::Nvfp4)
+        !matches!(
+            self,
+            WType::Iq4Nl | WType::Nvfp4 | WType::Trellis15 | WType::Trellis2 | WType::Trellis25 | WType::Trellis3
+        )
+    }
+
+    pub fn is_trellis(self) -> bool {
+        matches!(self, WType::Trellis15 | WType::Trellis2 | WType::Trellis25 | WType::Trellis3)
+    }
+
+    pub fn trellis_rate(self) -> Option<qx_quant::trellis::TrellisRate> {
+        use qx_quant::trellis::TrellisRate;
+        Some(match self {
+            WType::Trellis15 => TrellisRate::B1_5,
+            WType::Trellis2 => TrellisRate::B2,
+            WType::Trellis25 => TrellisRate::B2_5,
+            WType::Trellis3 => TrellisRate::B3,
+            _ => return None,
+        })
     }
 }
 
@@ -88,6 +110,10 @@ struct Job {
     hq: Vec<Vec<Q80>>,
     /// The hidden activations as Q8_K, for down formats with 256-element blocks.
     hqk: Vec<Vec<Q8K>>,
+    /// CatTrellis pre-rotated input vectors `H_{B_outer}(x * s_seed0)` per token.
+    x_rot: Vec<Vec<f32>>,
+    /// CatTrellis inner-rotated hidden activations `H_128(H_{B_outer}(h * s_seed0) * down_su)` per expert-token pair.
+    h2: Vec<Vec<f32>>,
     y: *mut f32,
 }
 
@@ -135,6 +161,10 @@ impl Shared {
         let nt = self.n_threads;
         let target = seq * nt as u64;
         let (ff, n) = (job.ff, job.n_embd);
+        if job.fmt.gate.is_trellis() {
+            self.run_trellis(t, target);
+            return;
+        }
         // 1. gate and up rows: index r over (distinct expert, row); each row is read once for all its tokens
         let ng = job.groups.len();
         for r in split(ng * 2 * ff, t, nt) {
@@ -154,7 +184,9 @@ impl Shared {
                     WType::Iq3Xxs => avx512::iq3xxs_q8k(row, xq),
                     WType::Iq1S => avx512::iq1s_q8k(row, xq),
                     WType::Q2K => avx512::q2k_q8k(row, xq),
-                    WType::Iq4Nl => panic!("IQ4_NL gate rows are not supported"),
+                    WType::Iq4Nl | WType::Trellis15 | WType::Trellis2 | WType::Trellis25 | WType::Trellis3 => {
+                        unreachable!()
+                    }
                 };
                 *job.gu.as_ptr().add(j * 2 * ff + rr).cast_mut() = v;
             }
@@ -193,9 +225,130 @@ impl Shared {
                         WType::Iq3Xxs => avx512::iq3xxs_q8k(row, &job.hqk[j]),
                         WType::Iq1S => avx512::iq1s_q8k(row, &job.hqk[j]),
                         WType::Q2K => avx512::q2k_q8k(row, &job.hqk[j]),
+                        WType::Trellis15 | WType::Trellis2 | WType::Trellis25 | WType::Trellis3 => unreachable!(),
                     };
                     *job.y.add(job.experts[j].out * n + r) = v;
                 }
+            }
+        }
+        wait_barrier(&self.bar[2], target);
+    }
+
+    /// CatTrellis expert pool execution: tail at `e.down + n * down_row_bytes` holds
+    /// `[gu_su (n f16) | gu_sv (2*ff f16) | down_su (ff f16) | down_sv (n f16)]`.
+    unsafe fn run_trellis(&self, t: usize, target: u64) {
+        let job = &mut *self.job.get();
+        let nt = self.n_threads;
+        let (ff, n) = (job.ff, job.n_embd);
+        let rate_gu = job.fmt.gate.trellis_rate().unwrap();
+        let rate_dn = job.fmt.down.trellis_rate().unwrap();
+        let gate_bytes = (n / 16) * (ff / 16) * rate_gu.tile_bytes();
+        let down_bytes = (ff / 16) * (n / 16) * rate_dn.tile_bytes();
+        let gu_blks = ff / 128;
+        let dn_blks = n / 128;
+        let ng = job.groups.len();
+
+        // Phase 1: gate and up 128-col blocks across all (distinct expert, gate/up, blk128)
+        let total_gu = ng * 2 * gu_blks;
+        for w in split(total_gu, t, nt) {
+            let gi = w / (2 * gu_blks);
+            let rem = w % (2 * gu_blks);
+            let is_up = rem >= gu_blks;
+            let blk = if is_up { rem - gu_blks } else { rem };
+            let (a, b) = job.groups[gi];
+            let e = job.experts[a];
+            let tail = e.down.add(down_bytes) as *const u16;
+            let gu_su = std::slice::from_raw_parts(tail, n);
+            let gu_sv = std::slice::from_raw_parts(tail.add(n + if is_up { ff } else { 0 }), ff);
+            let mat = std::slice::from_raw_parts(if is_up { e.up } else { e.gate }, gate_bytes);
+
+            let ntok = b - a;
+            let mut x2_storage: Vec<Vec<f32>> = Vec::with_capacity(ntok);
+            for j in a..b {
+                let xr = &job.x_rot[job.experts[j].tok];
+                let mut x2 = vec![0.0f32; n];
+                for i in 0..n {
+                    x2[i] = xr[i] * half::f16::from_bits(gu_su[i]).to_f32();
+                }
+                qx_quant::trellis::wht_inplace(&mut x2, 128);
+                x2_storage.push(x2);
+            }
+            let xs2: Vec<&[f32]> = x2_storage.iter().map(|v| v.as_slice()).collect();
+            let mut out_bufs: Vec<[f32; 128]> = vec![[0.0; 128]; ntok];
+            let mut out_slices: Vec<&mut [f32]> = out_bufs.iter_mut().map(|v| v.as_mut_slice()).collect();
+            crate::trellis::matvec_blk128(
+                mat,
+                &gu_sv[blk * 128..(blk + 1) * 128],
+                n,
+                ff,
+                blk,
+                rate_gu,
+                &xs2,
+                &mut out_slices,
+            );
+            let base_off = if is_up { ff } else { 0 } + blk * 128;
+            for (ti, j) in (a..b).enumerate() {
+                let dst = job.gu.as_ptr().add(j * 2 * ff + base_off).cast_mut();
+                std::ptr::copy_nonoverlapping(out_bufs[ti].as_ptr(), dst, 128);
+            }
+        }
+        wait_barrier(&self.bar[0], target);
+
+        // Phase 2: clamped SwiGLU + outer H_256 + down_su + H_128 per (expert, token)
+        let mut j = t;
+        while j < job.n_exp {
+            let gu = &job.gu[j * 2 * ff..(j + 1) * 2 * ff];
+            let c = job.fmt.clamp;
+            let mut h = vec![0.0f32; ff];
+            if c > 0.0 {
+                for i in 0..ff {
+                    h[i] = crate::math::qx_silu_mul(gu[i].min(c), gu[ff + i].clamp(-c, c));
+                }
+            } else {
+                for i in 0..ff {
+                    h[i] = crate::math::qx_silu_mul(gu[i], gu[ff + i]);
+                }
+            }
+            let h2 = &mut *job.h2.as_ptr().add(j).cast_mut();
+            h2.resize(ff, 0.0);
+            qx_quant::trellis::rotate_input(&h, h2);
+            let tail = job.experts[j].down.add(down_bytes) as *const u16;
+            let dn_su = std::slice::from_raw_parts(tail.add(n + 2 * ff), ff);
+            for i in 0..ff {
+                h2[i] *= half::f16::from_bits(dn_su[i]).to_f32();
+            }
+            qx_quant::trellis::wht_inplace(h2, 128);
+            j += nt;
+        }
+        wait_barrier(&self.bar[1], target);
+
+        // Phase 3: down 128-col blocks across all (distinct expert, blk128)
+        let total_dn = ng * dn_blks;
+        for w in split(total_dn, t, nt) {
+            let gi = w / dn_blks;
+            let blk = w % dn_blks;
+            let (a, b) = job.groups[gi];
+            let e = job.experts[a];
+            let tail = e.down.add(down_bytes) as *const u16;
+            let dn_sv = std::slice::from_raw_parts(tail.add(n + 2 * ff + ff), n);
+            let mat = std::slice::from_raw_parts(e.down, down_bytes);
+            let ntok = b - a;
+            let xs2: Vec<&[f32]> = (a..b).map(|j| job.h2[j].as_slice()).collect();
+            let mut out_bufs: Vec<[f32; 128]> = vec![[0.0; 128]; ntok];
+            let mut out_slices: Vec<&mut [f32]> = out_bufs.iter_mut().map(|v| v.as_mut_slice()).collect();
+            crate::trellis::matvec_blk128(
+                mat,
+                &dn_sv[blk * 128..(blk + 1) * 128],
+                ff,
+                n,
+                blk,
+                rate_dn,
+                &xs2,
+                &mut out_slices,
+            );
+            for (ti, j) in (a..b).enumerate() {
+                let dst = job.y.add(job.experts[j].out * n + blk * 128);
+                std::ptr::copy_nonoverlapping(out_bufs[ti].as_ptr(), dst, 128);
             }
         }
         wait_barrier(&self.bar[2], target);
@@ -221,6 +374,8 @@ impl Pool {
                 gu: Vec::new(),
                 hq: vec![Vec::new(); MAX_EXPERTS],
                 hqk: vec![Vec::new(); MAX_EXPERTS],
+                x_rot: Vec::new(),
+                h2: vec![Vec::new(); MAX_EXPERTS],
                 y: std::ptr::null_mut(),
             }),
             seq: AtomicU64::new(0),
@@ -299,9 +454,17 @@ impl Pool {
                     a = j;
                 }
             }
-            job.xq.resize(xs.len(), Vec::new());
-            for (q, x) in job.xq.iter_mut().zip(xs) {
-                quantize_q8_k(x, q);
+            if fmt.gate.is_trellis() {
+                job.x_rot.resize(xs.len(), Vec::new());
+                for (xr, x) in job.x_rot.iter_mut().zip(xs) {
+                    xr.resize(x.len(), 0.0);
+                    qx_quant::trellis::rotate_input(x, xr);
+                }
+            } else {
+                job.xq.resize(xs.len(), Vec::new());
+                for (q, x) in job.xq.iter_mut().zip(xs) {
+                    quantize_q8_k(x, q);
+                }
             }
             job.gu.resize(sorted.len() * 2 * ff, 0.0);
             job.y = y.as_mut_ptr();

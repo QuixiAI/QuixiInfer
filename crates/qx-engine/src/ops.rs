@@ -20,6 +20,11 @@ fn suffix(t: GgmlType) -> &'static str {
         GgmlType::IQ1_S => "iq1_s",
         GgmlType::Q2_K => "q2_k",
         GgmlType::Q5_K => "q5_k",
+        GgmlType::Trellis15 => "15",
+        GgmlType::Trellis2 => "2",
+        GgmlType::Trellis25 => "25",
+        GgmlType::Trellis3 => "3",
+        GgmlType::Fp8E4m3Ue8m0 => "fp8_e4m3_ue8m0",
         t => panic!("no GPU kernels for {t:?}"),
     }
 }

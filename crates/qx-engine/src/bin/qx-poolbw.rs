@@ -2,6 +2,7 @@
 //! pack's three main format mixes, at the batch sizes one decode layer hands it (1, 2, 6 experts) and at 64 for
 //! the streaming rate. Synthetic records in huge pages, far past the caches. `QX_DS_CPUS` picks the cores.
 use qx_cpu::pool::{Expert, ExpertFmt, Pool, WType};
+use qx_engine::experts::ggml_of;
 
 const E: usize = 5120;
 const FF: usize = 2304;
@@ -18,20 +19,6 @@ fn huge(bytes: usize) -> *mut u8 {
     }
 }
 
-fn row_bytes(t: WType, cols: usize) -> usize {
-    let per_block = match t {
-        WType::Iq1S => 50,
-        WType::Iq2Xxs => 66,
-        WType::Iq2Xs => 74,
-        WType::Iq2S => 82,
-        WType::Iq3Xxs => 98,
-        WType::Q2K => 84,
-        WType::Iq3S => 110,
-        WType::Iq4Nl | WType::Nvfp4 => unreachable!(),
-    };
-    cols / 256 * per_block
-}
-
 fn main() {
     let cpus = qx_engine::dsv41::pool_cpus();
     let mixes: [(&str, WType, WType); 3] = [("IQ2_XXS gate/up, IQ2_S down (10 layers)", WType::Iq2Xxs, WType::Iq2S), ("IQ2_S gate/up, IQ3_XXS down (10 layers)", WType::Iq2S, WType::Iq3Xxs), ("IQ1_S gate/up, IQ2_XS down (6 layers)", WType::Iq1S, WType::Iq2Xs)];
@@ -41,7 +28,7 @@ fn main() {
     let pool = Pool::new(&cpus);
     println!("pool on {} cores", cpus.len());
     for (name, g, d) in mixes {
-        let (gr, dr) = (row_bytes(g, E), row_bytes(d, FF));
+        let (gr, dr) = (ggml_of(g).bytes(E), ggml_of(d).bytes(FF));
         let (gb, db) = (FF * gr, E * dr);
         let rec = (2 * gb + db).next_multiple_of(4096);
         let bytes = n_rec * rec;

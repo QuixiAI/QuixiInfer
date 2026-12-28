@@ -8,7 +8,7 @@ use crate::ops::{self, MGemv, Seg};
 use anyhow::{anyhow, Result};
 use cubecl::prelude::CubeDim;
 use qx_cpu::pool::{Expert, ExpertFmt, Pool};
-use qx_gpu::kernel::modules::{DSV41, LAYER, MOE, STEP};
+use qx_gpu::kernel::modules::{DSV41, LAYER, MOE, STEP, TRELLIS};
 use qx_gpu::mem::DeviceBuf;
 use qx_gpu::Gpu;
 use qx_pack::ggml::GgmlType;
@@ -377,6 +377,9 @@ pub struct ChunkBufs {
     /// The grouped kernels' quantized hidden rows per selection (`qx_moe_quant_h_sel`): ff int8 and ff/256 scales.
     hq: DeviceBuf,
     hd: DeviceBuf,
+    /// CatTrellis chunk buffers (allocated only when any layer uses trellis experts): rotated inputs & hidden rows.
+    xrot: Option<DeviceBuf>,
+    hrot: Option<DeviceBuf>,
     /// A slot word that reads as "slot 0, generation 1" (the chunk kernels return at slot 0): the warm-up's target,
     /// and a batch descriptor pointing at it.
     warm_word: DeviceBuf,
@@ -558,6 +561,11 @@ pub struct DsEngine<'a> {
     pub slots: usize,
     /// The captured token (asynchronous mode), and whether the warm-up run before its capture happened.
     graphs: Vec<Option<cubecl_runtime::client::Graph>>,
+    /// CatTrellis outer Hadamard sign vectors (`seed0`) and window scratch buffers.
+    trellis_s0_e: DeviceBuf,
+    trellis_s0_ff: DeviceBuf,
+    trellis_xrot: DeviceBuf,
+    trellis_hrot: DeviceBuf,
     /// Per width: the graph of the KV-only variant (layers up to the last KV source, see `prompt_keep`).
     graphs_kv: Vec<Option<cubecl_runtime::client::Graph>>,
     /// Per width: whether its compile pass ran (see `forward_segments`); `warm` marks that pass while it runs.
@@ -1257,6 +1265,8 @@ impl<'a> DsEngine<'a> {
                 cand_count: fbuf(rows),
                 hq: fbuf(rows * if sel_fallback { k } else { 1 } * cfg.ff_exp / 4),
                 hd: fbuf(rows * if sel_fallback { k } else { 1 } * (cfg.ff_exp / 256)),
+                xrot: layers.iter().any(|l| l.experts.gate_ty.is_trellis()).then(|| buf(rows * E)),
+                hrot: layers.iter().any(|l| l.experts.gate_ty.is_trellis()).then(|| buf(rows * k * cfg.ff_exp)),
                 extra: fbuf(chunk_extra_units(&cfg, rows)),
                 warm_word: DeviceBuf::from_slice(&[1u64 << 48]),
                 warm_desc: DeviceBuf::new(32),
@@ -1575,6 +1585,10 @@ impl<'a> DsEngine<'a> {
             engram_ring: engram_pack.as_ref().map(|_| std::cell::RefCell::new(io_uring::IoUring::new(128).expect("engram io_uring"))),
             engram_pack,
             graphs: (0..=DS_TMAX).map(|_| None).collect(),
+            trellis_s0_e: DeviceBuf::from_slice(&qx_quant::trellis::seed0_signs(E)),
+            trellis_s0_ff: DeviceBuf::from_slice(&qx_quant::trellis::seed0_signs(cfg.ff_exp)),
+            trellis_xrot: buf(DS_TMAX * E),
+            trellis_hrot: buf(DS_TMAX * cfg.n_expert_used * cfg.ff_exp),
             graphs_kv: (0..=DS_TMAX).map(|_| None).collect(),
             warmed: vec![false; DS_TMAX + 1],
             warm: false,
@@ -1765,12 +1779,24 @@ impl<'a> DsEngine<'a> {
         self.s.yk.upload(&y);
     }
 
-    /// The GPU's integer expert kernels for the resident selections (slot 0 entries are skipped by the kernels).
+    /// The GPU's expert kernels for the resident selections (slot 0 entries are skipped by the kernels).
     fn launch_resident(&self, l: usize, k: usize, t: usize, slots: u64, xq: u64, xd: u64, gu: u64, out: u64) {
         let c = &self.cfg;
         let ex = &self.layers[l].experts;
         let (ff, gb) = (c.ff_exp, c.ff_exp * ex.gate_row_bytes);
         let (gsuf, dsuf) = (ops::suffix_of(ex.gate_ty), ops::suffix_of(ex.down_ty));
+        if ex.gate_ty.is_trellis() {
+            let db = E * ex.down_row_bytes;
+            let tail_off = (2 * gb + db) as u64;
+            let b_outer = qx_quant::trellis::outer_hadamard_block(E) as u64;
+            let kg = static_name(format!("qx_moe_gateup_trellis_{gsuf}"));
+            let kd = static_name(format!("qx_moe_down_trellis_{dsuf}"));
+            self.gpu.run(TRELLIS.kernel("qx_trellis_rot_in", CubeDim::new_1d(256)), ((E as u64 / b_outer) as u32, t as u32, 1), &[self.s.x.ptr, self.trellis_s0_e.ptr, self.trellis_xrot.ptr, E as u64, b_outer]);
+            self.gpu.run(TRELLIS.kernel(kg, CubeDim::new_1d(128)), ((2 * (ff / 128)) as u32, (k * t) as u32, 1), &[slots, self.trellis_xrot.ptr, k as u64, gu, ff as u64, E as u64, gb as u64, tail_off, 0]);
+            self.gpu.run(TRELLIS.kernel("qx_trellis_swiglu_rot", CubeDim::new_1d(256)), ((ff / 256) as u32, (k * t) as u32, 1), &[slots, gu, bits(c.clamp_exp[l]), self.trellis_s0_ff.ptr, self.trellis_hrot.ptr, ff as u64, 0]);
+            self.gpu.run(TRELLIS.kernel(kd, CubeDim::new_1d(128)), ((E / 128) as u32, (k * t) as u32, 1), &[slots, self.trellis_hrot.ptr, out, ff as u64, E as u64, (2 * gb) as u64, tail_off, 0]);
+            return;
+        }
         let kg = static_name(format!("qx_moe_gateup_q8k_{gsuf}_w20"));
         let kd = static_name(format!("qx_moe_down_q8k_{dsuf}"));
         self.gpu.run(MOE.kernel(kg, CubeDim::new_1d(256)), (((2 * ff) as u32).div_ceil(8), (k * t) as u32, 1), &[slots, xq, xd, k as u64, gu, ff as u64, E as u64, ex.gate_row_bytes as u64]);
@@ -1964,7 +1990,7 @@ impl<'a> DsEngine<'a> {
         let rb = pack.ple.row_bytes as usize;
         let mut raw = vec![0u8; rb];
         f.read_exact_at(&mut raw, pack.ple_row(r)).expect("engram row read");
-        let ty = qx_pack::ggml::GgmlType::from_id(13).unwrap(); // Q5_K
+        let ty = if rb == 264 { GgmlType::Fp8E4m3Ue8m0 } else { GgmlType::Q5_K };
         qx_pack::dequant(ty, &raw, out);
     }
 
@@ -2295,7 +2321,7 @@ impl<'a> DsEngine<'a> {
             set_affinity(0, &(0..n_cpu).collect::<Vec<_>>());
             let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&path).expect("engram table, direct");
             let fd = f.as_raw_fd();
-            let ty = qx_pack::ggml::GgmlType::from_id(13).unwrap(); // Q5_K
+            let ty = if rb == 264 { GgmlType::Fp8E4m3Ue8m0 } else { GgmlType::Q5_K };
             for layer in jobs.chunks(per_layer.max(1)) {
                 let per = layer.len().div_ceil(n_thr);
                 std::thread::scope(|sc| {
@@ -2376,7 +2402,7 @@ impl<'a> DsEngine<'a> {
                     done += 1;
                 }
             }
-            let ty = qx_pack::ggml::GgmlType::from_id(13).unwrap(); // Q5_K
+            let ty = if rb == 264 { GgmlType::Fp8E4m3Ue8m0 } else { GgmlType::Q5_K };
             let mut i = 0;
             for (ri, rows) in all_rows.iter().enumerate() {
                 let (ei, n) = (ri / t, ri % t);
@@ -2529,6 +2555,18 @@ impl<'a> DsEngine<'a> {
             }
             seen.push((ex.gate_ty, ex.down_ty));
             let (gsuf, dsuf) = (ops::suffix_of(ex.gate_ty), ops::suffix_of(ex.down_ty));
+            if ex.gate_ty.is_trellis() {
+                let xrot = cb.xrot.as_ref().unwrap().ptr;
+                let hrot = cb.hrot.as_ref().unwrap().ptr;
+                let gb = (ff * ex.gate_row_bytes) as u64;
+                let tail_off = (2 * ff * ex.gate_row_bytes + E * ex.down_row_bytes) as u64;
+                let b_outer = qx_quant::trellis::outer_hadamard_block(E) as u64;
+                self.gpu.run(TRELLIS.kernel("qx_trellis_rot_in", CubeDim::new_1d(256)), (1, 1, 1), &[cb.x.ptr, self.trellis_s0_e.ptr, xrot, E as u64, b_outer]);
+                self.gpu.run(TRELLIS.kernel(static_name(format!("qx_moe_gateup_trellis_{gsuf}_sel")), CubeDim::new_1d(128)), (1, 1, 1), &[word, xrot, k as u64, cb.gu.ptr, ff as u64, E as u64, gb, tail_off, cb.sel.ptr]);
+                self.gpu.run(TRELLIS.kernel("qx_trellis_swiglu_rot_sel", CubeDim::new_1d(256)), (1, 1, 1), &[word, cb.gu.ptr, 0, self.trellis_s0_ff.ptr, hrot, ff as u64, cb.sel.ptr]);
+                self.gpu.run(TRELLIS.kernel(static_name(format!("qx_moe_down_trellis_{dsuf}_sel")), CubeDim::new_1d(128)), (1, 1, 1), &[word, hrot, cb.out.ptr, ff as u64, E as u64, 2 * gb, tail_off, cb.sel.ptr]);
+                continue;
+            }
             for (name, info) in [
                 (format!("qx_moe_gateup_grp_{gsuf}"), vec![word, cb.xq.ptr, cb.xd.ptr, k as u64, cb.gu.ptr, ff as u64, E as u64, ex.gate_row_bytes as u64, 1, cb.sel.ptr]),
                 (format!("qx_moe_down_grp_{dsuf}"), vec![word, cb.hq.ptr, cb.hd.ptr, 0, cb.out.ptr, ff as u64, E as u64, 0, ex.down_row_bytes as u64, cb.sel.ptr, 1]),
@@ -3155,6 +3193,30 @@ impl<'a> DsEngine<'a> {
             let gb = ff * ex.gate_row_bytes;
             // the expert formats differ per layer (the UD quant mixes them): the kernel variants per layer
             let (gsuf, dsuf) = (ops::suffix_of(ex.gate_ty), ops::suffix_of(ex.down_ty));
+            let mut n_used = 0usize;
+            if ex.gate_ty.is_trellis() {
+                let xrot = cb.xrot.as_ref().unwrap().ptr;
+                let hrot = cb.hrot.as_ref().unwrap().ptr;
+                let db = E * ex.down_row_bytes;
+                let tail_off = (2 * gb + db) as u64;
+                let b_outer = qx_quant::trellis::outer_hadamard_block(E) as u64;
+                let kg = static_name(format!("qx_moe_gateup_trellis_{gsuf}_sel"));
+                let kd = static_name(format!("qx_moe_down_trellis_{dsuf}_sel"));
+                self.gpu.run(TRELLIS.kernel("qx_trellis_rot_in", CubeDim::new_1d(256)), ((E as u64 / b_outer) as u32, rows as u32, 1), &[cb.x.ptr, self.trellis_s0_e.ptr, xrot, E as u64, b_outer]);
+                for &(e, ord) in &launch {
+                    let m = lists[e].len() as u32;
+                    if m > 0 {
+                        n_used += 1;
+                        let word = cb.slots_tbl[l % 2].ptr + 8 * e as u64;
+                        let sl = cb.sel.ptr + (offs[e] * 4) as u64;
+                        self.gpu.run(MOE.kernel("qx_moe_wait_word", CubeDim::new_1d(1)), (1, 1, 1), &[word, generation]);
+                        self.gpu.run(TRELLIS.kernel(kg, CubeDim::new_1d(128)), ((2 * (ff / 128)) as u32, m, 1), &[word, xrot, k as u64, cb.gu.ptr, ff as u64, E as u64, gb as u64, tail_off, sl]);
+                        self.gpu.run(TRELLIS.kernel("qx_trellis_swiglu_rot_sel", CubeDim::new_1d(256)), ((ff / 256) as u32, m, 1), &[word, cb.gu.ptr, bits(clamp_exp[l]), self.trellis_s0_ff.ptr, hrot, ff as u64, sl]);
+                        self.gpu.run(TRELLIS.kernel(kd, CubeDim::new_1d(128)), ((E / 128) as u32, m, 1), &[word, hrot, cb.out.ptr, ff as u64, E as u64, (2 * gb) as u64, tail_off, sl]);
+                    }
+                    self.gpu.run(MOE.kernel("qx_moe_signal", CubeDim::new_1d(1)), (1, 1, 1), &[d.chunk_done.dptr, ord]);
+                }
+            } else {
             // QX_DS_CHUNK_GROUPED=0: the per-selection kernels (each selection re-reads its expert) instead of the
             // grouped ones (a weight block decoded once per warp for up to 8 rows; bit-identical)
             let grouped = !std::env::var("QX_DS_CHUNK_GROUPED").is_ok_and(|v| v == "0");
@@ -3163,7 +3225,6 @@ impl<'a> DsEngine<'a> {
             let mma = grouped && *MMA.get_or_init(|| !std::env::var("QX_DS_CHUNK_MMA").is_ok_and(|v| v == "0"));
             let kg = static_name(if mma { format!("qx_moe_gateup_mma_{gsuf}") } else if grouped { format!("qx_moe_gateup_grp_{gsuf}") } else { format!("qx_moe_gateup_q8k_{gsuf}_w20_sel") });
             let kd = static_name(if mma { format!("qx_moe_down_mma_{dsuf}") } else if grouped { format!("qx_moe_down_grp_{dsuf}") } else { format!("qx_moe_down_q8k_{dsuf}_sel") });
-            let mut n_used = 0usize;
             // QX_DS_CHUNK_BATCH=B (default 0 = one launch set per expert): the batched grouped kernels take B
             // experts per launch, each block waiting on its own expert's word. Measured slower at 16 (2026-11-06:
             // 8.4 against 7.0 ms per token at 2048 rows), kept for the record.
@@ -3310,6 +3371,7 @@ impl<'a> DsEngine<'a> {
                 if let Some(ord) = pending {
                     self.gpu.run(MOE.kernel("qx_moe_signal", CubeDim::new_1d(1)), (1, 1, 1), &[d.chunk_done.dptr, ord]);
                 }
+            }
             }
             }
             let order_len = n_used;

@@ -23,6 +23,14 @@ pub enum GgmlType {
     /// NVFP4: 64 E2M1 values in 32 bytes with four UE4M3 sub-block scales (ggml's block_nvfp4; ModelOpt's
     /// per-tensor `weight_scale_2` travels as a separate F32 `.scale` tensor).
     NVFP4,
+    /// CatTrellis mul1 16x16 tiles (256 weights/tile) at 1.5, 2.0, 2.5, 3.0 bits/weight.
+    /// Tile bytes: 48, 64, 80, 96. Per-channel FP16 su/sv scales travel in the expert record tail.
+    Trellis15,
+    Trellis2,
+    Trellis25,
+    Trellis3,
+    /// Native FP8 E4M3 with UE8M0 scales per 32 elements (256 E4M3 bytes + 8 UE8M0 bytes = 264 B per 256 values).
+    Fp8E4m3Ue8m0,
 }
 
 impl GgmlType {
@@ -46,6 +54,11 @@ impl GgmlType {
             29 => Self::IQ1_M,
             30 => Self::BF16,
             40 => Self::NVFP4,
+            100 => Self::Trellis15,
+            101 => Self::Trellis2,
+            102 => Self::Trellis25,
+            103 => Self::Trellis3,
+            104 => Self::Fp8E4m3Ue8m0,
             _ => return None,
         })
     }
@@ -70,6 +83,11 @@ impl GgmlType {
             Self::IQ1_M => 29,
             Self::BF16 => 30,
             Self::NVFP4 => 40,
+            Self::Trellis15 => 100,
+            Self::Trellis2 => 101,
+            Self::Trellis25 => 102,
+            Self::Trellis3 => 103,
+            Self::Fp8E4m3Ue8m0 => 104,
         }
     }
 
@@ -92,7 +110,16 @@ impl GgmlType {
             Self::IQ1_S => (256, 50),
             Self::IQ1_M => (256, 56),
             Self::NVFP4 => (64, 36),
+            Self::Trellis15 => (256, 48),
+            Self::Trellis2 => (256, 64),
+            Self::Trellis25 => (256, 80),
+            Self::Trellis3 => (256, 96),
+            Self::Fp8E4m3Ue8m0 => (256, 264),
         }
+    }
+
+    pub fn is_trellis(self) -> bool {
+        matches!(self, Self::Trellis15 | Self::Trellis2 | Self::Trellis25 | Self::Trellis3)
     }
 
     /// Bytes of `n` elements; `n` must be a whole number of blocks.

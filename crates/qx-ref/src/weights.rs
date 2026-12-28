@@ -91,7 +91,13 @@ fn compat_input(ty: GgmlType, x: &[f32]) -> Option<Vec<f32>> {
         GgmlType::Q6_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q2_K | GgmlType::IQ2_S | GgmlType::IQ3_S | GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ3_XXS | GgmlType::IQ1_S | GgmlType::IQ1_M => Some(round_q8_k(x)),
         GgmlType::BF16 => Some(x.iter().map(|v| half::bf16::from_f32(*v).to_f32()).collect()),
         GgmlType::F16 => Some(x.iter().map(|v| half::f16::from_f32(*v).to_f32()).collect()),
-        GgmlType::F32 | GgmlType::I32 => None,
+        GgmlType::F32
+        | GgmlType::I32
+        | GgmlType::Trellis15
+        | GgmlType::Trellis2
+        | GgmlType::Trellis25
+        | GgmlType::Trellis3
+        | GgmlType::Fp8E4m3Ue8m0 => None,
     }
 }
 
