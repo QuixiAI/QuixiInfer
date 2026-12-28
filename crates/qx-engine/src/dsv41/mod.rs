@@ -957,6 +957,14 @@ fn read_profile(path: &std::path::Path, n_layer: usize, ne: usize) -> Option<Vec
     (v.len() == n_layer * ne).then_some(v)
 }
 
+impl Drop for DsEngine<'_> {
+    fn drop(&mut self) {
+        // Replays may still need the expert thread. Join it before freeing its buffers.
+        self.gpu.release_graphs(self.graphs.iter_mut().chain(&mut self.graphs_kv));
+        drop(self.driver.take());
+    }
+}
+
 impl<'a> DsEngine<'a> {
     /// From a plain GGUF: experts computed by the pool from the mapped file.
     pub fn load(g: &'a Gguf, max_ctx: usize) -> Result<Self> {

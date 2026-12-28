@@ -3,7 +3,7 @@ use crate::kernel::CudaSource;
 use burn_cubecl::cubecl::prelude::*;
 use cubecl::cuda::{CudaDevice, CudaRuntime};
 use cubecl::server::{Handle, KernelArguments, MetadataBindingInfo};
-use cubecl_runtime::client::Client;
+use cubecl_runtime::client::{Client, Graph};
 use cubecl_runtime::runtime::Runtime;
 
 pub struct Gpu {
@@ -62,6 +62,16 @@ impl Gpu {
 
     pub fn sync(&self) {
         block_on(self.client.sync()).expect("device sync");
+    }
+
+    /// Release the engine's last graph references while their buffers are still alive.
+    /// CubeCL queues graph destruction on its device worker. The blocking call must
+    /// follow the drops so the worker finishes before process exit tears down CUDA.
+    pub fn release_graphs<'a>(&self, slots: impl IntoIterator<Item = &'a mut Option<Graph>>) {
+        let released = slots.into_iter().filter_map(Option::take).count();
+        if released != 0 && !std::thread::panicking() {
+            self.sync();
+        }
     }
 }
 

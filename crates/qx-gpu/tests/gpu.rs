@@ -13,6 +13,31 @@ fn add_scalar(gpu: &Gpu) -> Result<(), String> {
     if v.iter().all(|&e| e == 5.0) { Ok(()) } else { Err(format!("x[0]={}", v[0])) }
 }
 
+fn graph_shutdown(gpu: &Gpu) -> Result<(), String> {
+    // Use two sparse caches as in the DeepSeek decode and KV-only paths.
+    let mut decode = [None, None];
+    let mut kv = [None, None];
+    let x = gpu.upload(&[0f32]);
+    let launch = || gpu.launch(SMOKE.kernel("qx_add_scalar", CubeDim::new_1d(256)), (1, 1, 1), &[&x], &[1, 1]);
+    for slot in [&mut decode[1], &mut kv[0]] {
+        gpu.client.graph_prepare().unwrap();
+        launch();
+        gpu.client.start_capture().unwrap();
+        launch();
+        let graph = gpu.client.stop_capture().unwrap();
+        // SAFETY: x lives through the sync and all accesses use the capture stream.
+        unsafe { graph.replay().unwrap() };
+        *slot = Some(graph);
+    }
+    gpu.sync();
+    assert!(x.memory.is_bound(), "the captured launches must pin x");
+    gpu.release_graphs(decode.iter_mut().chain(&mut kv));
+    // Check before any further client call could itself drain the device queue.
+    assert!(!x.memory.is_bound(), "graph destruction still pending at shutdown");
+    assert_eq!(gpu.download::<f32>(&x), [4.0]);
+    Ok(())
+}
+
 fn convert_roundtrip(gpu: &Gpu) -> Result<(), String> {
     // Every E4M3 code, plus values around them, plus out-of-range values.
     let mut xs: Vec<f32> = (0u8..=255).filter(|&c| c & 0x7f != 0x7f).map(r::e4m3_to_f32).collect();
@@ -57,7 +82,7 @@ fn math_bitwise(gpu: &Gpu) -> Result<(), String> {
 fn main() {
     qx_gpu::init();
     let gpu = Gpu::new();
-    let tests: &[(&str, Test)] = &[("add_scalar", add_scalar), ("convert_roundtrip", convert_roundtrip), ("math_bitwise", math_bitwise)];
+    let tests: &[(&str, Test)] = &[("add_scalar", add_scalar), ("convert_roundtrip", convert_roundtrip), ("math_bitwise", math_bitwise), ("graph_shutdown", graph_shutdown)];
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     let mut failed = 0;
     for (name, t) in tests {

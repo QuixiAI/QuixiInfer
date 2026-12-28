@@ -579,6 +579,19 @@ fn blocks(n: usize, t: u32) -> (u32, u32, u32) {
     ((n as u32).div_ceil(t), 1, 1)
 }
 
+impl Drop for Engine<'_> {
+    fn drop(&mut self) {
+        let draft = self.drafter.iter_mut().flat_map(|d| &mut d.graphs);
+        self.gpu.release_graphs(
+            std::iter::once(&mut self.graph)
+                .chain(&mut self.win_graphs)
+                .chain(&mut self.batch_graphs)
+                .chain(&mut self.split_graphs)
+                .chain(draft),
+        );
+    }
+}
+
 impl<'a> Engine<'a> {
     /// `cache_budget` bytes of VRAM hold routed experts, filled in `cache_order`; the rest run on the CPU.
     /// `load_slots` with `QX_SLOTS` sequence slots (default 1).
